@@ -1,10 +1,12 @@
 
-import cv2
+import csv
 import json
 from pathlib import Path
+import os
 
 # ==========================================
-# SYNDATA-FIT PORTABLE VISUALIZATION PIPELINE
+# SYNDATA-FIT
+# PORTABLE MASTER MANIFEST GENERATOR
 # ==========================================
 
 BASE_DIR = Path(__file__).resolve().parent
@@ -15,178 +17,245 @@ DATASET_CANDIDATES = [
     BASE_DIR.parent / "New folder" / "Syndata_Output"
 ]
 
-DATASET_ROOT = next(
-    (
-        folder for folder in DATASET_CANDIDATES
-        if folder.is_dir()
-        and any(
-            (item / "images").is_dir()
-            and (item / "annotations").is_dir()
-            for item in folder.iterdir()
-            if item.is_dir()
-        )
-    ),
-    None
-)
+# Action-specific dataset configuration
+ACTION_CONFIG = {
+    "walking": {
+        "annotation_folder": "annotations_17keypoints_pelvis_triangle",
+        "visualization_folder": "visualizations_17keypoints_pelvis_triangle",
+        "json_key": "keypoints",
+        "visualization_suffix": ""
+    },
+    "jogging": {
+        "annotation_folder": "annotations_camera_test",
+        "visualization_folder": "visualizations_camera_test",
+        "json_key": "joints",
+        "visualization_suffix": "_skeleton"
+    },
+    "jumping_jacks": {
+        "annotation_folder": "annotations_static_camera",
+        "visualization_folder": "visualizations_static_camera",
+        "json_key": "keypoints",
+        "visualization_suffix": ""
+    }
+}
 
-if DATASET_ROOT is None:
-    raise FileNotFoundError(
-        "Syndata_Output folder not found. "
-        "Place it inside or alongside the project folder."
-    )
+EXPECTED_FRAMES = 100
+EXPECTED_KEYPOINTS = 17
 
-CONNECTIONS = [
-    ("head", "neck"),
-    ("neck", "left_shoulder"),
-    ("neck", "right_shoulder"),
-    ("left_shoulder", "right_shoulder"),
-    ("left_shoulder", "left_elbow"),
-    ("left_elbow", "left_wrist"),
-    ("right_shoulder", "right_elbow"),
-    ("right_elbow", "right_wrist"),
-    ("left_shoulder", "left_hip"),
-    ("right_shoulder", "right_hip"),
-    ("left_hip", "right_hip"),
-    ("hips", "left_hip"),
-    ("hips", "right_hip"),
-    ("left_hip", "left_knee"),
-    ("left_knee", "left_ankle"),
-    ("left_ankle", "left_toe"),
-    ("right_hip", "right_knee"),
-    ("right_knee", "right_ankle"),
-    ("right_ankle", "right_toe")
+FIELDS = [
+    "frame",
+    "action",
+    "joint_count",
+    "image",
+    "annotation",
+    "visualization"
 ]
 
-actions = sorted(
-    folder.name
-    for folder in DATASET_ROOT.iterdir()
-    if folder.is_dir()
-    and (folder / "images").is_dir()
-    and (folder / "annotations").is_dir()
-)
+MANIFEST_PATH = BASE_DIR / "manifest.csv"
 
-if not actions:
-    raise FileNotFoundError("No valid action folders found.")
 
-total_success = 0
-total_errors = 0
+def find_dataset_root():
+    for candidate in DATASET_CANDIDATES:
+        if not candidate.is_dir():
+            continue
 
-for action in actions:
+        if all(
+            (candidate / action / "images").is_dir()
+            and (
+                candidate / action /
+                config["annotation_folder"]
+            ).is_dir()
+            and (
+                candidate / action /
+                config["visualization_folder"]
+            ).is_dir()
+            for action, config in ACTION_CONFIG.items()
+        ):
+            return candidate
 
-    dataset = DATASET_ROOT / action
-    image_folder = dataset / "images"
-    annotation_folder = dataset / "annotations"
-    output_folder = dataset / "visualizations"
+    raise FileNotFoundError(
+        "Could not locate Syndata_Output with all "
+        "three expected action folder structures."
+    )
 
-    output_folder.mkdir(parents=True, exist_ok=True)
 
-    image_files = sorted(image_folder.glob("frame_*.png"))
+def relative_path(path):
+    return Path(
+        os.path.relpath(path, BASE_DIR)
+    ).as_posix()
 
-    success_count = 0
+
+def validate_annotation(path, action, frame, json_key):
+    with open(path, "r", encoding="utf-8") as file:
+        data = json.load(file)
+
+    if data.get("frame") != frame:
+        raise ValueError(
+            f"Incorrect frame number: {data.get('frame')}"
+        )
+
+    if data.get("action") != action:
+        raise ValueError(
+            f"Incorrect action: {data.get('action')}"
+        )
+
+    keypoints = data.get(json_key)
+
+    if not isinstance(keypoints, dict):
+        raise ValueError(
+            f"Missing or invalid JSON field: {json_key}"
+        )
+
+    if len(keypoints) != EXPECTED_KEYPOINTS:
+        raise ValueError(
+            f"Expected {EXPECTED_KEYPOINTS} keypoints, "
+            f"found {len(keypoints)}"
+        )
+
+    return len(keypoints)
+
+
+def main():
+    dataset_root = find_dataset_root()
+
+    print("Dataset root:", dataset_root)
+    print("Expected actions:", len(ACTION_CONFIG))
+    print("Expected frames per action:", EXPECTED_FRAMES)
+
+    records = []
     errors = []
 
-    print(f"\n===== {action.upper()} VISUALIZATION =====")
-    print("Images found:", len(image_files))
+    for action, config in ACTION_CONFIG.items():
 
-    for image_path in image_files:
+        action_root = dataset_root / action
+        image_folder = action_root / "images"
 
-        try:
-            frame_number = int(
-                image_path.stem.replace("frame_", "")
+        annotation_folder = (
+            action_root / config["annotation_folder"]
+        )
+
+        visualization_folder = (
+            action_root / config["visualization_folder"]
+        )
+
+        print(f"\n========== {action.upper()} ==========")
+
+        image_files = sorted(image_folder.glob("frame_*.png"))
+
+        print("Images found:", len(image_files))
+
+        if len(image_files) != EXPECTED_FRAMES:
+            errors.append(
+                f"{action}: expected {EXPECTED_FRAMES} images, "
+                f"found {len(image_files)}"
             )
 
-            json_path = (
-                annotation_folder /
-                f"frame_{frame_number:04d}.json"
+        action_records = 0
+
+        for frame in range(1, EXPECTED_FRAMES + 1):
+
+            image_path = image_folder / f"frame_{frame:04d}.png"
+
+            annotation_path = (
+                annotation_folder / f"frame_{frame:04d}.json"
             )
 
-            if not json_path.is_file():
-                raise FileNotFoundError(
-                    f"Missing annotation: {json_path.name}"
-                )
+            visualization_path = (
+                visualization_folder /
+                f"frame_{frame:04d}"
+                f"{config['visualization_suffix']}.png"
+            )
 
-            image = cv2.imread(str(image_path))
-
-            if image is None:
-                raise ValueError("Cannot read image")
-
-            with open(
-                json_path, "r", encoding="utf-8"
-            ) as file:
-                data = json.load(file)
-
-            if data.get("action") != action:
-                raise ValueError("Action label mismatch")
-
-            if data.get("frame") != frame_number:
-                raise ValueError("Frame number mismatch")
-
-            joints = data.get("joints", {})
-
-            if len(joints) != 17:
-                raise ValueError("Expected 17 joints")
-
-            height, width = image.shape[:2]
-            points = {}
-
-            for name, joint in joints.items():
-
-                if not joint["in_frame"]:
-                    continue
-
-                x, y = joint["2d"]
-
-                points[name] = (
-                    int(x * (width - 1)),
-                    int(y * (height - 1))
-                )
-
-            for a, b in CONNECTIONS:
-
-                if a in points and b in points:
-                    cv2.line(
-                        image, points[a], points[b],
-                        (0, 255, 0), 3, cv2.LINE_AA
+            try:
+                if not image_path.is_file():
+                    raise FileNotFoundError(
+                        f"Missing image: {image_path.name}"
                     )
 
-            for point in points.values():
-                cv2.circle(
-                    image, point, 6,
-                    (0, 0, 255), -1, cv2.LINE_AA
+                if not annotation_path.is_file():
+                    raise FileNotFoundError(
+                        f"Missing annotation: {annotation_path.name}"
+                    )
+
+                if not visualization_path.is_file():
+                    raise FileNotFoundError(
+                        f"Missing visualization: "
+                        f"{visualization_path.name}"
+                    )
+
+                joint_count = validate_annotation(
+                    annotation_path,
+                    action,
+                    frame,
+                    config["json_key"]
                 )
 
-            output_path = (
-                output_folder /
-                f"frame_{frame_number:04d}_skeleton.png"
-            )
+                records.append({
+                    "frame": frame,
+                    "action": action,
+                    "joint_count": joint_count,
+                    "image": relative_path(image_path),
+                    "annotation": relative_path(annotation_path),
+                    "visualization": relative_path(
+                        visualization_path
+                    )
+                })
 
-            if not cv2.imwrite(str(output_path), image):
-                raise RuntimeError(
-                    "Could not save visualization"
+                action_records += 1
+
+            except Exception as error:
+                errors.append(
+                    f"{action} frame {frame:04d}: {error}"
                 )
 
-            success_count += 1
+        print("Valid records:", action_records)
 
-        except Exception as error:
-            errors.append((image_path.name, str(error)))
+    print("\n========== MANIFEST SUMMARY ==========")
 
-    total_success += success_count
-    total_errors += len(errors)
+    for action in ACTION_CONFIG:
+        count = sum(
+            record["action"] == action
+            for record in records
+        )
+        print(f"{action}: {count} records")
 
-    print("Successfully processed:", success_count)
-    print("Errors:", len(errors))
-    print("Output:", output_folder)
+    print("Total valid records:", len(records))
+    print("Total errors:", len(errors))
 
-    for frame, message in errors:
-        print(f"ERROR: {frame}: {message}")
+    if errors:
+        print("\nERROR DETAILS:")
+        for error in errors:
+            print("-", error)
 
-print("\n===== PORTABLE VISUALIZATION SUMMARY =====")
-print("Dataset root:", DATASET_ROOT)
-print("Actions detected:", len(actions))
-print("Total visualizations processed:", total_success)
-print("Total errors:", total_errors)
+        print(
+            "\nMANIFEST NOT WRITTEN. "
+            "Correct the errors before generating it."
+        )
+        return
 
-if total_errors == 0 and total_success > 0:
-    print("SUCCESS: All action visualizations completed!")
-else:
-    print("WARNING: Check the errors above.")
+    if len(records) != EXPECTED_FRAMES * len(ACTION_CONFIG):
+        print("\nERROR: Unexpected total record count.")
+        print("MANIFEST NOT WRITTEN.")
+        return
+
+    with open(
+        MANIFEST_PATH,
+        "w",
+        newline="",
+        encoding="utf-8"
+    ) as csvfile:
+
+        writer = csv.DictWriter(
+            csvfile,
+            fieldnames=FIELDS
+        )
+
+        writer.writeheader()
+        writer.writerows(records)
+
+    print("\nManifest saved:", MANIFEST_PATH)
+    print("SUCCESS: All 300 records validated and written.")
+
+
+if __name__ == "__main__":
+    main()

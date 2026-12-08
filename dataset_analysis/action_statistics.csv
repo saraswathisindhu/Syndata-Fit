@@ -1,0 +1,4 @@
+action,frames,total_keypoints,visible,invisible,invalid,missing_files,visibility_percent
+jogging,100,1700,1700,0,0,0,100.0
+jumping_jacks,100,1700,1700,0,0,0,100.0
+walking,100,1600,1600,0,0,0,100.0
